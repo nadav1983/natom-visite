@@ -17,7 +17,7 @@ async function fill(p, d) { for (const [k, v] of Object.entries(d)) { await p.$e
 async function clickText(p, t) { await p.evaluate(t => [...document.querySelectorAll('button')].find(b => b.innerText.includes(t)).click(), t); }
 const fail = m => { console.error('FAIL:', m); process.exitCode = 1; };
 // admin
-const A = await newPage(430, 932, 3); await waitText(A, 'Accedi'); await clickText(A, 'Crea un nuovo account'); await waitText(A, 'Richiedi l');
+const A = await newPage(430, 932, 3); A.on('console', m => { if (/attivita/.test(m.text())) console.log('  [console]', m.text()); }); await waitText(A, 'Accedi'); await clickText(A, 'Crea un nuovo account'); await waitText(A, 'Richiedi l');
 await fill(A, { nome: 'Nadav', telefono: '1', email: 'nadavabramovraffael@gmail.com', password: 'emu-only-test' }); await clickText(A, 'Registrati'); await waitText(A, 'Ho verificato');
 let link; for (let i = 0; i < 40 && !link; i++) { const o = await (await fetch(`http://localhost:9099/emulator/v1/projects/${PJ}/oobCodes`)).json(); link = (o.oobCodes || []).find(c => c.requestType === 'VERIFY_EMAIL')?.oobLink; if (!link) await sleep(300); }
 await fetch(link); await clickText(A, 'Ho verificato'); await waitText(A, 'Database non ancora caricato');
@@ -70,6 +70,7 @@ await A.evaluate(() => document.querySelector('#actPer [data-p="7g"]').click());
   // come fa l'app (writeBatch): anche il negozio riceve un nuovo updatedAt, così la cache locale dello storico si rinnova
   const r2 = await fetch(`http://localhost:8080/v1/projects/${PJ}/databases/(default)/documents/shops/${idA}?updateMask.fieldPaths=updatedAt`, { method: 'PATCH', headers: { Authorization: 'Bearer owner', 'content-type': 'application/json' }, body: JSON.stringify({ fields: { updatedAt: { timestampValue: new Date().toISOString() } } }) });
   if (!r2.ok) fail('touch negozio ' + r2.status); await sleep(1500);
+  await A.evaluate(() => document.querySelector('#actRefresh').click()); await sleep(2500); // tasto Aggiorna: rilettura completa
   await A.evaluate(() => document.querySelector('#actPer [data-p="30g"]').click()); await sleep(1500);
   if ((await A.$eval('#actList', e => e.innerText)).includes('richiamare')) fail('voce di 40 giorni fa visibile in 30 giorni');
   await A.evaluate(() => document.querySelector('#actPer [data-p=sempre]').click());
@@ -82,6 +83,27 @@ await A.evaluate(() => document.querySelector('#actPer [data-p="7g"]').click());
   const l = await A.$eval('#actList', e => e.innerText); const chipsS = await A.$eval('#actWho', e => e.innerText.replace(/\n/g, ' / ')); log('chip Da sempre:', chipsS);
   if (!l.includes('richiamare') || l.includes('Preziosi Galli')) fail('filtro venditore in Da sempre');
   log('Da sempre + filtro Luca ✓'); await A.evaluate(() => [...document.querySelectorAll('#actWho .chip')][0].click()); }
+// Natom Campagne (server): scrive su un negozio già modificato da Luca + su 30 negozi mai toccati → mai visibile, Luca resta
+{ const ids = [await idOf(A, 'Compro Oro Centrale'), ...[...(await A.evaluate(() => [...window.__natom.S.rows.keys()]))].slice(0, 6)];
+  for (let k = 0; k < 30; k++) ids.push('campx' + k);
+  const F = o => ({ fields: Object.fromEntries(Object.entries(o).map(([k, v]) => [k, typeof v === 'string' ? { stringValue: v } : v])) });
+  for (const id of ids) {
+    const h = await fetch(`http://localhost:8080/v1/projects/${PJ}/databases/(default)/documents/shops/${id}/history`, { method: 'POST', headers: { Authorization: 'Bearer owner', 'content-type': 'application/json' },
+      body: JSON.stringify(F({ nome: 'SYNC Campagne', uid: 'natom-campagne-server', at: { timestampValue: new Date().toISOString() }, nuovo: { booleanValue: false }, modifiche: { mapValue: { fields: { camp_facebook: { mapValue: { fields: { da: { nullValue: null }, a: { stringValue: 'fb' } } } } } } } })) });
+    const m = id.startsWith('campx') ? '' : '?updateMask.fieldPaths=updatedAt&updateMask.fieldPaths=modificato_da&updateMask.fieldPaths=ultima_modifica&updateMask.fieldPaths=camp_facebook';
+    const r = await fetch(`http://localhost:8080/v1/projects/${PJ}/databases/(default)/documents/shops/${id}${m}`, { method: 'PATCH', headers: { Authorization: 'Bearer owner', 'content-type': 'application/json' },
+      body: JSON.stringify(F({ updatedAt: { timestampValue: new Date().toISOString() }, modificato_da: 'SYNC Campagne', ultima_modifica: new Date().toISOString().slice(0, 10) + ' 12:00', camp_facebook: 'fb', ...(id.startsWith('campx') ? { ragione_sociale: 'Camp ' + id } : {}) })) });
+    if (!h.ok || !r.ok) fail('scrittura SYNC ' + h.status + ' ' + r.status); }
+  await sleep(2500);
+  await A.evaluate(() => document.querySelector('#actPer [data-p=sempre]').click());
+  await A.waitForFunction(() => /negozi/.test(document.querySelector('#actSum')?.innerText || '') && !/Caricamento|Aggiornamento/.test(document.querySelector('#actSum')?.innerText || ''), { timeout: 20000 }).catch(() => {});
+  await sleep(1500);
+  const all = await A.evaluate(() => document.querySelector('#actWho').innerText + '\n' + document.querySelector('#actSum').innerText + '\n' + document.querySelector('#actList').innerText);
+  log('dopo SYNC Campagne (Da sempre):', all.split('\n').slice(0, 6).join(' | '));
+  if (/SYNC/i.test(all)) fail('voci SYNC Campagne visibili');
+  if (!/Luca Rossi \(5\)/.test(all)) fail('Luca non ha più 5 voci');
+  if (!all.includes('Compro Oro Centrale')) fail('Compro Oro Centrale (Luca) sparito dopo SYNC');
+  log('SYNC Campagne nascosto, attività di Luca intatta ✓'); }
 await A.evaluate(() => document.querySelector('#actPer [data-p=oggi]').click()); await A.waitForFunction(() => /6\s*negozi/.test(document.querySelector('#actSum')?.innerText || ''), { timeout: 10000 });
 await A.evaluate(() => { const t = document.querySelector('#toast'); t && t.classList.add('hidden'); window.scrollTo(0, 0); }); await sleep(300);
 await A.screenshot({ path: 'screenshots/attivita.png' }); log('screenshot salvato');

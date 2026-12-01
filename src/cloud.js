@@ -4,7 +4,7 @@ import { initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, con
   signInWithEmailAndPassword, signOut, onAuthStateChanged, sendEmailVerification, sendPasswordResetEmail,
   EmailAuthProvider, reauthenticateWithCredential, deleteUser } from 'firebase/auth';
 import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, connectFirestoreEmulator, doc, setDoc, updateDoc, deleteDoc,
-  collection, query, where, onSnapshot, getDocs, getDocsFromServer, writeBatch, serverTimestamp, Timestamp, orderBy, limit } from 'firebase/firestore';
+  collection, query, where, onSnapshot, getDocs, getDocsFromServer, writeBatch, serverTimestamp, Timestamp, orderBy, limit, collectionGroup, startAfter } from 'firebase/firestore';
 import { firebaseConfig, EMULATOR, ADMIN_EMAIL } from './firebase-config.js';
 
 let app, auth, db;
@@ -77,10 +77,28 @@ export async function fetchChangedFromServer(sinceMs) {
   const s = await getDocsFromServer(query(collection(db, 'shops'), where('updatedAt', '>', Timestamp.fromMillis(Math.max(0, sinceMs)))));
   return s.docs.map(d => fromDoc(d.id, d.data()));
 }
-// Storico completo di un negozio dal server (pagina Attività)
-export async function getHistoryAll(id, lim = 500) {
-  const s = await getDocsFromServer(query(collection(db, 'shops', id, 'history'), orderBy('at', 'desc'), limit(lim)));
-  return s.docs.map(d => { const x = d.data({ serverTimestamps: 'estimate' }); return { uid: x.uid || '', nome: x.nome || '', nuovo: !!x.nuovo, modifiche: x.modifiche || {}, atMs: x.at && x.at.toMillis ? x.at.toMillis() : Date.now() }; });
+// Voce di storico -> oggetto semplice (con id, per unire le letture incrementali senza doppioni)
+const histDoc = d => { const x = d.data({ serverTimestamps: 'estimate' }); return { hid: d.id, uid: x.uid || '', nome: x.nome || '', nuovo: !!x.nuovo, modifiche: x.modifiche || {}, atMs: x.at && x.at.toMillis ? x.at.toMillis() : Date.now() }; };
+// Storico di un negozio dal server (pagina Attività). Con sinceMs: solo le voci più nuove (lettura incrementale).
+export async function getHistoryAll(id, sinceMs = 0, lim = 500) {
+  const c = collection(db, 'shops', id, 'history');
+  const q = sinceMs > 0 ? query(c, where('at', '>', Timestamp.fromMillis(sinceMs)), orderBy('at', 'desc'), limit(lim)) : query(c, orderBy('at', 'desc'), limit(lim));
+  return (await getDocsFromServer(q)).docs.map(histDoc);
+}
+// Tutto lo storico di TUTTI i negozi con una sola query (collectionGroup), a pagine, solo le voci dopo sinceMs.
+// Richiede: regola "match /{path=**}/history/{id} allow read" + indice collection group su "at".
+// Se mancano, Firestore risponde permission-denied / failed-precondition e la pagina Attività usa il metodo per negozio.
+export async function getHistoryGroup(sinceMs = 0, onPage, page = 2000) {
+  const out = []; let last = null;
+  for (;;) {
+    const parts = [collectionGroup(db, 'history'), where('at', '>', Timestamp.fromMillis(Math.max(0, sinceMs))), orderBy('at', 'asc')];
+    if (last) parts.push(startAfter(last)); parts.push(limit(page));
+    const s = await getDocsFromServer(query(...parts));
+    for (const d of s.docs) { const p = d.ref.parent.parent; if (p && p.parent.id === 'shops') out.push({ shop: p.id, ...histDoc(d) }); }
+    if (onPage) onPage(out.length);
+    if (s.size < page) break; last = s.docs[s.docs.length - 1];
+  }
+  return out;
 }
 export const newShopId = () => doc(collection(db, 'shops')).id;
 
@@ -100,7 +118,7 @@ export async function getHistorySince(id, sinceMs, lim = 30) {
   return s.docs.map(d => { const x = d.data({ serverTimestamps: 'estimate' }); return { ...x, atMs: x.at && x.at.toMillis ? x.at.toMillis() : Date.now() }; });
 }
 export async function getHistory(id) {
-  const s = await getDocs(query(collection(db, 'shops', id, 'history'), orderBy('at', 'desc'), limit(50)));
+  const s = await getDocs(query(collection(db, 'shops', id, 'history'), orderBy('at', 'desc'), limit(200)));
   return s.docs.map(d => d.data());
 }
 

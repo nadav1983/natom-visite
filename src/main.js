@@ -275,7 +275,7 @@ function filtered() {
     if (f.em === 'no' && r.email) continue;
     if (f.vis === 'si' && r.visitato !== 'sì') continue;
     if (f.vis === 'no' && r.visitato === 'sì') continue;
-    if (f.vis === 'oggi' && !(r.ultima_modifica || '').startsWith(t)) continue;
+    if (f.vis === 'oggi' && (sysRow(r) || !(r.ultima_modifica || '').startsWith(t))) continue;
     if (f.vis === 'ric' && !(r.data_ricontatto && r.data_ricontatto <= t)) continue;
     if (qs.length) { const k = searchKey(r); if (!qs.every(w => k.includes(w))) continue; }
     out.push(r);
@@ -416,7 +416,7 @@ function viewDetail(id) {
   ${r.visitato === 'sì' ? '' : '<button class="btn green" id="visNow">✓ Segna visitato oggi</button>'}
   <div class="card"><div class="sec">Visita</div>${VISIT_COLS.filter(c => c !== 'colore').map(c => fieldHtml(c, r)).join('')}</div>
   <div class="card"><div class="sec">Dati negozio</div>${ORIG_COLS.map(c => fieldHtml(c, r)).join('')}</div>
-  <div class="card"><div class="muted">Ultima modifica: <b>${esc(base.ultima_modifica || '—')}</b>${base.modificato_da ? ' da <b>' + esc(base.modificato_da) + '</b>' : ''}</div>
+  <div class="card"><div class="muted">${sysRow(base) ? 'Ultima modifica: vedi Storico modifiche' : `Ultima modifica: <b>${esc(base.ultima_modifica || '—')}</b>${base.modificato_da ? ' da <b>' + esc(base.modificato_da) + '</b>' : ''}`}</div>
    ${isNew ? '' : '<button class="btn light" id="hist">Storico modifiche</button>'}</div>
   <div class="savebar"><div class="saved" id="saved"></div><button class="btn gold" id="save">💾 Salva</button></div>${datalists()}`;
   $('#aTel').onclick = () => openExt('tel:' + tel);
@@ -487,7 +487,7 @@ async function viewHistory(id) {
   const r = S.rows.get(id); setTitle('Storico', true);
   app.innerHTML = `<div class="dname">${esc(r?.ragione_sociale || '')}</div><div id="h" class="loading">Carico lo storico…</div>`;
   try {
-    const hs = await C.getHistory(id);
+    const hs = (await C.getHistory(id)).filter(x => !isSys(x)); // le modifiche automatiche di Natom Campagne non si mostrano
     $('#h').className = ''; $('#h').innerHTML = hs.length ? hs.map(x => `<div class="card"><b>${esc(x.nome)}</b> · <span class="muted">${esc(x.quando || '')}</span>${x.nuovo ? ' <span class="badge ok">nuovo</span>' : ''}
       ${Object.entries(x.modifiche || {}).map(([k, v]) => `<div class="hrow"><b>${esc(LABELS[k] || k)}</b>: <s>${esc(v.da ?? '—')}</s> → ${esc(v.a ?? '—')}</div>`).join('')}</div>`).join('') : '<div class="card">Nessuna modifica registrata.</div>';
   } catch (e) { $('#h').textContent = 'Storico non disponibile offline. ' + errIt(e); }
@@ -503,7 +503,7 @@ function viewMenu() {
   <div class="card"><div class="stat"><span>Negozi nel database</span><b>${rows.length.toLocaleString('it-IT')}</b></div>
    <div class="stat"><span>Visitati</span><b>${rows.filter(r => r.visitato === 'sì').length}</b></div>
    <div class="stat"><span>Colorati</span><b>${rows.filter(r => r.colore).length}</b></div>
-   <div class="stat"><span>Modificati oggi</span><b>${rows.filter(r => (r.ultima_modifica || '').startsWith(t)).length}</b></div></div>
+   <div class="stat"><span>Modificati oggi</span><b>${rows.filter(r => !sysRow(r) && (r.ultima_modifica || '').startsWith(t)).length}</b></div></div>
   <button class="btn gold" id="exAll">⬇ Scarica Excel aggiornato</button>
   <button class="btn" id="exToday">⬇ Scarica solo modifiche di oggi</button>
   <button class="btn" id="bkp">💾 Backup (Excel completo con storico)</button>
@@ -527,7 +527,7 @@ function viewMenu() {
   if (adm) { $('#users').onclick = () => go('#/admin'); $('#legBtn').onclick = () => go('#/legenda'); $('#imp').onclick = () => pickExcel(); const lb = $('#loadBase'); if (lb) lb.onclick = () => uploadBase(); }
 }
 function sortedRows(todayOnly) {
-  let rows = [...S.rows.values()]; if (todayOnly) rows = rows.filter(r => (r.ultima_modifica || '').startsWith(today()));
+  let rows = [...S.rows.values()]; if (todayOnly) rows = rows.filter(r => !sysRow(r) && (r.ultima_modifica || '').startsWith(today()));
   return rows.sort((a, b) => { const ar = /^r\d+$/.test(a._id), br = /^r\d+$/.test(b._id); if (ar && br) return a._id < b._id ? -1 : 1; if (ar !== br) return ar ? -1 : 1; return String(a.ultima_modifica || '').localeCompare(String(b.ultima_modifica || '')); });
 }
 // Backup: Excel completo + storico delle modifiche degli ultimi BKP_DAYS giorni
@@ -656,18 +656,18 @@ function viewLegenda() {
 }
 
 // ---------------- Attività venditori (admin + utenti con canViewActivity dati dall admin) ----------------
-// Negozi aggiunti/modificati per utente. Candidati = negozi con updatedAt nel periodo (cache locale, già aggiornata
-// in tempo reale da watchChanges/onSnapshot); per ognuno si legge solo lo storico del periodo (poche letture).
-const ACT = { period: 'oggi', who: '', cache: new Map(), seq: 0, sync: false };
-// Le scritture automatiche (SYNC Campagne, server) NON devono più "spingere fuori" le attività dei venditori:
-// niente tetto sui negozi candidati (prima: i 5000 più recenti per updatedAt). Si leggono gli storici solo dei
-// negozi cambiati dopo l'ultima lettura (cache locale), prima quelli modificati per ultimi da un operatore.
-// Le voci di sistema sono nascoste di default (chip "Mostra SYNC").
-const ACT_MAX_ALL = 50000; // solo protezione: in pratica tutti i negozi toccati
-const actMax = () => ACT_MAX_ALL;
+// L'attività si ricava SOLO dallo storico (shops/{id}/history), voce per voce e per operatore: NON da "modificato da"
+// del negozio (che le scritture automatiche di Natom Campagne sovrascrivono). Le voci automatiche (SYNC Campagne,
+// server) non vengono mai mostrate né contate e non vengono nemmeno salvate nella cache locale.
+// Lettura: 1) se le regole/indice lo permettono, UNA query collectionGroup sullo storico, solo le voci nuove
+// dall'ultima lettura; 2) altrimenti per negozio, solo i negozi cambiati e solo le voci nuove (incrementale).
+// Niente tetto: tutte le voci degli operatori sono sempre incluse. Finché il caricamento non è completo non si
+// mostrano numeri parziali.
+const ACT = { period: 'oggi', who: '', seq: 0 };
 const SYS_UIDS = new Set(['natom-campagne-server']);
 const isSys = x => SYS_UIDS.has(x?.uid) || /^SYNC\b/i.test(String(x?.nome || ''));
 const sysRow = r => /^SYNC\b/i.test(String(r?.modificato_da || ''));
+const ACT_KEY = 'acthist2', GRP_OVERLAP = 120000;
 const MULTI = p => p !== 'oggi' && p !== 'ieri';
 const dayKey = ms => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); };
 const dayLabel = ms => new Date(ms).toLocaleDateString('it-IT', { weekday: 'short', day: '2-digit', month: '2-digit', year: 'numeric' });
@@ -702,79 +702,126 @@ function viewActivity() {
   app.innerHTML = `<div class="chips" id="actPer">${[['oggi', 'Oggi'], ['ieri', 'Ieri'], ['7g', 'Ultimi 7 giorni'], ['30g', 'Ultimi 30 giorni'], ['sempre', 'Da sempre']].map(([v, l]) => `<button type="button" class="chip ${ACT.period === v ? 'on' : ''}" data-p="${v}">${l}</button>`).join('')}</div>
    <button class="btn light" id="actRefresh" style="margin-top:8px">🔄 Aggiorna</button><div class="chips" id="actWho" style="margin-top:8px"></div><div id="actSum" class="muted" style="margin:10px 2px"></div><div id="actList"><div class="loading">Carico le attività…</div></div>`;
   $('#actPer').onclick = e => { const b = e.target.closest('[data-p]'); if (!b) return; ACT.period = b.dataset.p; ACT.who = ''; $('#actPer').querySelectorAll('.chip').forEach(x => x.classList.toggle('on', x === b)); drawActivity(); };
-  $('#actWho').onclick = e => { const sb = e.target.closest('[data-sync]'); if (sb) { ACT.sync = !ACT.sync; ACT.who = ''; drawActivity(true); return; }
-    const b = e.target.closest('[data-w]'); if (!b) return; ACT.who = b.dataset.w; drawActivity(true); };
+  $('#actWho').onclick = e => { const b = e.target.closest('[data-w]'); if (!b) return; ACT.who = b.dataset.w; drawActivity(true); };
   $('#actRefresh').onclick = async e => { const b = e.target; b.disabled = true; b.textContent = '🔄 Aggiorno…';
     try { await forceRefresh(); } catch (er) { toast(errIt(er), 5000); }
-    if (b.isConnected) { b.disabled = false; b.textContent = '🔄 Aggiorna'; } ACT.entries = null; drawActivity(); };
+    if (b.isConnected) { b.disabled = false; b.textContent = '🔄 Aggiorna'; } ACT.forceFull = true; drawActivity(); };
   $('#actList').onclick = e => { const it = e.target.closest('[data-id]'); if (it) go('#/shop/' + encodeURIComponent(it.dataset.id)); };
   drawActivity();
 }
+// cache: { grpMax, shops: { id: { t: copertura (ms), max: ultima voce letta (anche di sistema), any: ha storico, h: [voci operatori] } } }
+async function actCache() {
+  if (!ACT.hc) { let c = null; try { c = await L.getMeta(ACT_KEY); } catch {} ACT.hc = c && c.shops ? c : { grpMax: null, shops: {} }; if (!c) { try { await L.setMeta('acthist', null); } catch {} } } // vecchia cache (v1.1.4) liberata
+  return ACT.hc;
+}
+function actMerge(c, id, list, t) {
+  const rec = c.shops[id] || (c.shops[id] = { t: 0, max: 0, any: false, h: [] });
+  const seen = new Set(rec.h.map(x => x.hid));
+  for (const x of list) { rec.any = true; if (x.atMs > rec.max) rec.max = x.atMs; if (isSys(x) || seen.has(x.hid)) continue; seen.add(x.hid);
+    rec.h.push({ hid: x.hid, uid: x.uid, nome: x.nome, nuovo: x.nuovo, modifiche: x.modifiche, atMs: x.atMs }); }
+  rec.h.sort((a, b) => a.atMs - b.atMs); // dalla più vecchia alla più nuova
+  if (t > rec.t) rec.t = t;
+}
+// Aggiorna la cache dello storico dal server. onProg(testo) per l'avanzamento. Ritorna { failed }.
+async function actLoad(onProg) {
+  const c = await actCache(); let failed = 0, dirty = false;
+  if (!navigator.onLine) return { failed: -1 };
+  if (ACT.grp !== false) {
+    try {
+      // lettura completa la prima volta, col tasto Aggiorna e una volta alla settimana (sicurezza), altrimenti solo le voci nuove
+      const full = ACT.forceFull || c.grpMax == null || !c.grpFullAt || Date.now() - c.grpFullAt > 7 * 864e5;
+      const since = full ? 0 : Math.max(0, c.grpMax - GRP_OVERLAP);
+      const list = await withTimeout(C.getHistoryGroup(since, n => onProg && onProg(`Carico lo storico… ${n} voci lette`)), 120000);
+      if (full) c.shops = {}; // si svuota solo dopo una lettura riuscita
+      const by = new Map(); let mx = full ? 0 : c.grpMax || 0;
+      for (const x of list) { if (!by.has(x.shop)) by.set(x.shop, []); by.get(x.shop).push(x); if (x.atMs > mx) mx = x.atMs; }
+      for (const [id, l] of by) actMerge(c, id, l, 0);
+      c.grpMax = mx; if (full) { c.grpFullAt = Date.now(); ACT.forceFull = false; } ACT.grp = true; dirty = list.length > 0 || full;
+    } catch (e) {
+      if (e.code === 'permission-denied' || e.code === 'failed-precondition' || e.code === 'invalid-argument') { ACT.grp = false; console.info('attivita: collectionGroup non disponibile, lettura per negozio', e.code); }
+      else throw e;
+    }
+  }
+  if (ACT.grp === false) {
+    if (c.grpMax != null) { c.grpMax = null; c.grpFullAt = 0; } // la copertura per negozio vale solo in questa modalità
+    // negozi toccati dall'app e cambiati dopo l'ultima lettura; prima quelli toccati per ultimi da un operatore
+    const need = [...S.rows.values()].filter(r => rowTime(r) > 0 && (r.ultima_modifica || r.modificato_da) && !(c.shops[r._id] && c.shops[r._id].t >= rowTime(r)))
+      .sort((a, b) => (sysRow(a) - sysRow(b)) || (rowTime(b) - rowTime(a)));
+    let i = 0, done = 0, lastSave = Date.now();
+    const prog = () => onProg && need.length > 5 && onProg(`Carico lo storico… ${done}/${need.length} negozi`);
+    prog();
+    const worker = async () => { while (i < need.length) { const r = need[i++];
+      try { const l = await withTimeout(C.getHistoryAll(r._id), 15000); delete c.shops[r._id]; actMerge(c, r._id, l, rowTime(r)); dirty = true; }
+      catch (e) { failed++; console.warn('history', r._id, e.code || e.message); if (e.code === 'permission-denied' || e.code === 'resource-exhausted') throw e; }
+      done++; prog();
+      if (Date.now() - lastSave > 15000) { lastSave = Date.now(); try { await L.setMeta(ACT_KEY, c); } catch {} } } };
+    await Promise.all(Array.from({ length: 16 }, worker));
+  }
+  if (dirty) { try { await L.setMeta(ACT_KEY, c); } catch (e) { console.warn('acthist', e); } }
+  return { failed };
+}
+function actBuild(p) {
+  const [from, to] = actRange(p), c = ACT.hc, map = new Map(); let imported = 0;
+  for (const [id, rec] of Object.entries(c.shops)) {
+    for (const x of rec.h) {
+      if (x.atMs < from || x.atMs >= to) continue;
+      const k = (x.uid || x.nome) + '|' + id + (MULTI(p) ? '|' + dayKey(x.atMs) : ''); let e = map.get(k);
+      if (!e) map.set(k, e = { id, uid: x.uid || '', nome: x.nome || '?', at: 0, nuovo: false, mods: {}, n: 0 });
+      e.n++; if (x.nuovo) e.nuovo = true; e.at = Math.max(e.at, x.atMs);
+      // voci in ordine di tempo: "da" della prima, "a" dell'ultima
+      for (const [f, v] of Object.entries(x.modifiche || {})) e.mods[f] = e.mods[f] ? { da: e.mods[f].da, a: v.a } : { ...v };
+    }
+  }
+  // negozi toccati da un operatore senza storico (vecchia importazione Excel) e negozi non letti (offline)
+  for (const r of S.rows.values()) {
+    const t = rowTime(r); if (!(t > 0 && t >= from && t < to) || !(r.ultima_modifica || r.modificato_da) || sysRow(r)) continue;
+    const rec = c.shops[r._id];
+    if (rec && !rec.any && rec.t >= t) imported++;
+    else if (!rec && ACT.grp === false) { const k = (r.modificato_da || '?') + '|' + r._id; if (!map.has(k)) map.set(k, { id: r._id, uid: '', nome: r.modificato_da || '?', at: t, nuovo: false, mods: {}, n: 1, noDetail: true }); }
+  }
+  return { entries: [...map.values()].sort((a, b) => b.at - a.at), imported };
+}
 async function drawActivity(onlyFilter) {
   if (location.hash !== '#/attivita' || !$('#actList')) return;
-  const seq = ++ACT.seq, p = ACT.period, [from, to] = actRange(p);
-  if (!onlyFilter || !ACT.entries) {
-    if (ACT.loading) { ACT.again = true; return; }
-    ACT.loading = true; ACT.again = false;
-    const listEl = () => $('#actList');
-    try {
-      // cache locale dello storico per negozio: si rilegge dal server SOLO se il negozio è cambiato dopo l'ultima lettura
-      if (!ACT.hc) { let c = null; try { c = await L.getMeta('acthist'); } catch {} ACT.hc = new Map(Object.entries(c || {})); }
-      // candidati: solo negozi davvero toccati dall'app (data > 0 e "ultima modifica"/"modificato da"), non i 13.000 del database iniziale
-      const cand = [...S.rows.values()].filter(r => rowTime(r) > 0 && rowTime(r) >= from && (r.ultima_modifica || r.modificato_da))
-        .sort((a, b) => (sysRow(a) - sysRow(b)) || (rowTime(b) - rowTime(a))); // prima i negozi toccati per ultimi da un operatore
-      const take = cand.slice(0, actMax(p));
-      const need = take.filter(r => { const c = ACT.hc.get(r._id); return !c || c.t < rowTime(r); });
-      let i = 0, done = 0, failed = 0, lastP = 0;
-      const prog = () => { const el = listEl(); if (el && need.length > 5 && Date.now() - lastP > 250) { lastP = Date.now(); el.innerHTML = `<div class="loading">Carico le attività… ${done}/${need.length}</div>`; } };
-      if (need.length && !navigator.onLine) failed = need.length;
-      else {
-        prog();
-        const worker = async () => { while (i < need.length) { const r = need[i++];
-          try { const h = await withTimeout(C.getHistoryAll(r._id), 15000); ACT.hc.set(r._id, { t: rowTime(r), h }); }
-          catch (e) { failed++; console.warn('history', r._id, e.code || e.message); if (e.code === 'permission-denied' || e.code === 'resource-exhausted') throw e; }
-          done++; prog(); } };
-        await Promise.all(Array.from({ length: 16 }, worker));
-        if (need.length) { try { await L.setMeta('acthist', Object.fromEntries(ACT.hc)); } catch (e) { console.warn('acthist', e); } }
-      }
-      const map = new Map(); let imported = 0;
-      for (const r of take) {
-        const c = ACT.hc.get(r._id);
-        if (!c) { const k = (r.modificato_da || '?') + '|' + r._id; map.set(k, { id: r._id, uid: '', nome: r.modificato_da || '?', at: rowTime(r), nuovo: false, mods: {}, n: 1, noDetail: true, sys: sysRow(r) }); continue; }
-        const hs = c.h.filter(x => x.atMs >= from && x.atMs < to);
-        if (!hs.length) { if (!c.h.length && rowTime(r) < to) imported++; continue; }
-        for (const x of [...hs].reverse()) {
-          const k = (x.uid || x.nome) + '|' + r._id + (MULTI(p) ? '|' + dayKey(x.atMs) : ''); let e = map.get(k);
-          if (!e) map.set(k, e = { id: r._id, uid: x.uid || '', nome: x.nome || '?', at: 0, nuovo: false, mods: {}, n: 0, sys: isSys(x) });
-          e.at = Math.max(e.at, x.atMs); e.n++; if (x.nuovo) e.nuovo = true;
-          for (const [f, v] of Object.entries(x.modifiche || {})) e.mods[f] = e.mods[f] ? { da: e.mods[f].da, a: v.a } : { ...v };
-        }
-      }
-      ACT.entries = [...map.values()].sort((a, b) => b.at - a.at);
-      ACT.extra = { imported, truncated: cand.length - take.length, offline: failed > 0 };
-    } catch (e) {
-      console.error('attivita', e); ACT.entries = null;
-      const el = listEl();
-      if (el) { el.innerHTML = `<div class="card"><b>Non riesco a caricare le attività.</b><div class="muted">${esc(errIt(e))}</div><button class="btn gold" id="actRetry">Riprova</button></div>`; $('#actRetry').onclick = () => drawActivity(); }
-      return;
-    } finally {
-      ACT.loading = false;
-      if (ACT.again) { ACT.again = false; setTimeout(() => drawActivity(), 0); }
-    }
-    if (ACT.again || location.hash !== '#/attivita' || !$('#actList')) return;
+  ++ACT.seq; const p = ACT.period;
+  const show = () => { const b = actBuild(p); ACT.entries = b.entries; ACT.extra = { ...(ACT.extra || {}), imported: b.imported }; };
+  if (onlyFilter && ACT.ready) { show(); return actRender(p); }
+  if (ACT.ready) { show(); actRender(p); } // dati già completi: si mostrano subito, l'aggiornamento arriva sotto
+  if (ACT.loading) { ACT.again = true; return; }
+  ACT.loading = true; ACT.again = false;
+  const first = !ACT.ready;
+  if (first) { $('#actWho').innerHTML = ''; $('#actSum').innerHTML = '⏳ Caricamento in corso: i numeri compariranno quando è completo.'; $('#actList').innerHTML = '<div class="loading">Carico le attività…</div>'; }
+  else if (ACT.extra) { ACT.extra.updating = true; actRender(p); }
+  let lastP = 0;
+  const onProg = txt => { if (!first || Date.now() - lastP < 250) return; lastP = Date.now(); const el = $('#actList'); if (el) el.innerHTML = `<div class="loading">${esc(txt)}<br><span class="muted">I numeri compariranno a caricamento completo.</span></div>`; };
+  try {
+    const r = await actLoad(onProg);
+    ACT.ready = true; ACT.extra = { offline: r.failed !== 0, updating: false };
+  } catch (e) {
+    console.error('attivita', e);
+    if (first) { const el = $('#actList'); if (el) { $('#actSum').innerHTML = ''; el.innerHTML = `<div class="card"><b>Non riesco a caricare le attività.</b><div class="muted">${esc(errIt(e))}</div><button class="btn gold" id="actRetry">Riprova</button></div>`; $('#actRetry').onclick = () => drawActivity(); } }
+    else if (ACT.extra) ACT.extra = { ...ACT.extra, updating: false, offline: true };
+    ACT.loading = false; if (!first && location.hash === '#/attivita' && $('#actList')) { show(); actRender(ACT.period); }
+    return;
+  } finally {
+    ACT.loading = false;
+    if (ACT.again) { ACT.again = false; setTimeout(() => drawActivity(), 0); }
   }
+  if (location.hash !== '#/attivita' || !$('#actList')) return;
+  show(); actRender(ACT.period);
+}
+function actRender(p) {
+  if (!ACT.entries || !$('#actList')) return;
   const ok = S.profile.ruolo === 'admin' ? null : new Set(S.profile.canViewActivityOf || []);
-  const vis = ACT.entries.filter(e => ACT.sync || !e.sys), nSys = ACT.entries.length - ACT.entries.filter(e => !e.sys).length;
-  const all = ok ? vis.filter(e => !e.noDetail && ok.has(e.uid)) : vis, users = new Map();
+  const all = ok ? ACT.entries.filter(e => !e.noDetail && ok.has(e.uid)) : ACT.entries, users = new Map();
   for (const e of all) users.set(e.nome, (users.get(e.nome) || 0) + 1);
   if (ACT.who && !users.has(ACT.who)) ACT.who = '';
   $('#actWho').innerHTML = `<button type="button" class="chip ${!ACT.who ? 'on' : ''}" data-w="">Tutti (${all.length})</button>` +
-    [...users.entries()].sort((a, b) => b[1] - a[1]).map(([n, c]) => `<button type="button" class="chip ${ACT.who === n ? 'on' : ''}" data-w="${esc(n)}">${esc(n)} (${c})</button>`).join('') +
-    (ok ? '' : `<button type="button" class="chip ${ACT.sync ? 'on' : ''}" data-sync="1" title="Modifiche automatiche di sistema (SYNC Campagne)">⚙️ Mostra SYNC${nSys ? ` (${nSys})` : ''}</button>`);
+    [...users.entries()].sort((a, b) => b[1] - a[1]).map(([n, c]) => `<button type="button" class="chip ${ACT.who === n ? 'on' : ''}" data-w="${esc(n)}">${esc(n)} (${c})</button>`).join('');
   const list = ACT.who ? all.filter(e => e.nome === ACT.who) : all;
   const nNew = list.filter(e => e.nuovo).length, x = ACT.extra;
   $('#actSum').innerHTML = `<b>${new Set(list.map(e => e.id)).size}</b> negozi · ${nNew} nuovi · ${list.length - nNew} modificati${MULTI(p) ? (n => ` · ${n} ${n === 1 ? 'giorno' : 'giorni'}`)(new Set(list.map(e => dayKey(e.at))).size) : ''}` +
-    (x.imported ? `<br>+ ${x.imported} aggiornati da importazione Excel` : '') + (x.truncated ? `<br>Mostrati i ${actMax(p)} più recenti (${x.truncated} esclusi)` : '') +
+    (x.imported ? `<br>+ ${x.imported} aggiornati da importazione Excel` : '') + (x.updating ? '<br>🔄 Aggiornamento in corso…' : '') +
     (x.offline ? '<br>⚠ Offline: dettagli delle modifiche non disponibili per alcuni negozi' : '');
   const groups = new Map();
   if (MULTI(p)) { for (const e of list) { const d = dayKey(e.at); if (!groups.has(d)) groups.set(d, []); groups.get(d).push(e); } }
