@@ -22,6 +22,8 @@ await fill(A, { nome: 'Nadav', telefono: '1', email: 'nadavabramovraffael@gmail.
 let link; for (let i = 0; i < 40 && !link; i++) { const o = await (await fetch(`http://localhost:9099/emulator/v1/projects/${PJ}/oobCodes`)).json(); link = (o.oobCodes || []).find(c => c.requestType === 'VERIFY_EMAIL')?.oobLink; if (!link) await sleep(300); }
 await fetch(link); await clickText(A, 'Ho verificato'); await waitText(A, 'Database non ancora caricato');
 await A.evaluate(async b => { const bin = Uint8Array.from(atob(b), c => c.charCodeAt(0)); await window.__natom.importExcel(bin.buffer, 'x.xlsx'); }, b64); await waitText(A, 'negozi trovati');
+// registro attività nel database acceso (come farà l'admin dopo aver pubblicato le regole)
+await fetch(`http://localhost:8080/v1/projects/${PJ}/databases/(default)/documents/config/features?updateMask.fieldPaths=activity`, { method: 'PATCH', headers: { Authorization: 'Bearer owner', 'content-type': 'application/json' }, body: JSON.stringify({ fields: { activity: { booleanValue: true } } }) });
 // venditori
 async function rep(nome, email) { const p = await newPage(); await waitText(p, 'Accedi'); await clickText(p, 'Crea un nuovo account'); await waitText(p, 'Richiedi l');
   await fill(p, { nome, telefono: '+39 333 0000000', email, password: 'venditore1' }); await clickText(p, 'Registrati'); await waitText(p, 'in attesa'); return p; }
@@ -64,13 +66,12 @@ await A.evaluate(() => document.querySelector('#actPer [data-p=ieri]').click());
 await A.evaluate(() => document.querySelector('#actPer [data-p="7g"]').click()); await A.waitForFunction(() => /6\s*negozi/.test(document.querySelector('#actSum')?.innerText || ''), { timeout: 10000 }); log('7 giorni:', (await A.$eval('#actSum', e => e.innerText)).split('\n')[0]);
 // "Da sempre": voce storica di 40 giorni fa (inserita direttamente nell'emulatore) → raggruppamento per giorno
 { const idA = await idOf(A, 'Gioielleria Aurora'); const old = new Date(Date.now() - 40 * 864e5);
-  const r = await fetch(`http://localhost:8080/v1/projects/${PJ}/databases/(default)/documents/shops/${idA}/history`, { method: 'POST', headers: { Authorization: 'Bearer owner', 'content-type': 'application/json' },
-    body: JSON.stringify({ fields: { nome: { stringValue: 'Luca Rossi' }, uid: { stringValue: 'x' }, at: { timestampValue: old.toISOString() }, nuovo: { booleanValue: false }, modifiche: { mapValue: { fields: { esito: { mapValue: { fields: { da: { nullValue: null }, a: { stringValue: 'richiamare' } } } } } } } } }) });
-  if (!r.ok) fail('insert storico vecchio ' + r.status);
-  // come fa l'app (writeBatch): anche il negozio riceve un nuovo updatedAt, così la cache locale dello storico si rinnova
-  const r2 = await fetch(`http://localhost:8080/v1/projects/${PJ}/databases/(default)/documents/shops/${idA}?updateMask.fieldPaths=updatedAt`, { method: 'PATCH', headers: { Authorization: 'Bearer owner', 'content-type': 'application/json' }, body: JSON.stringify({ fields: { updatedAt: { timestampValue: new Date().toISOString() } } }) });
-  if (!r2.ok) fail('touch negozio ' + r2.status); await sleep(1500);
-  await A.evaluate(() => document.querySelector('#actRefresh').click()); await sleep(2500); // tasto Aggiorna: rilettura completa
+  // voce vecchia importata dallo storico (come lo script di importazione): in activity/, poi config/features.rev cambia
+  const r = await fetch(`http://localhost:8080/v1/projects/${PJ}/databases/(default)/documents/activity?documentId=bf-old-1`, { method: 'POST', headers: { Authorization: 'Bearer owner', 'content-type': 'application/json' },
+    body: JSON.stringify({ fields: { shopId: { stringValue: idA }, ragione_sociale: { stringValue: 'Gioielleria Aurora' }, nome: { stringValue: 'Luca Rossi' }, uid: { stringValue: 'x' }, at: { timestampValue: old.toISOString() }, nuovo: { booleanValue: false }, modifiche: { mapValue: { fields: { esito: { mapValue: { fields: { da: { nullValue: null }, a: { stringValue: 'richiamare' } } } } } } } } }) });
+  if (!r.ok) fail('insert attività vecchia ' + r.status);
+  await fetch(`http://localhost:8080/v1/projects/${PJ}/databases/(default)/documents/config/features?updateMask.fieldPaths=rev`, { method: 'PATCH', headers: { Authorization: 'Bearer owner', 'content-type': 'application/json' }, body: JSON.stringify({ fields: { rev: { timestampValue: new Date().toISOString() } } }) });
+  await sleep(2500);
   await A.evaluate(() => document.querySelector('#actPer [data-p="30g"]').click()); await sleep(1500);
   if ((await A.$eval('#actList', e => e.innerText)).includes('richiamare')) fail('voce di 40 giorni fa visibile in 30 giorni');
   await A.evaluate(() => document.querySelector('#actPer [data-p=sempre]').click());
@@ -111,4 +112,7 @@ await A.screenshot({ path: 'screenshots/attivita.png' }); log('screenshot salvat
 await A.evaluate(() => document.querySelector('#actList [data-id]').click()); await waitText(A, 'Storico modifiche'); log('tap → scheda negozio aperta:', await A.$eval('.dname', e => e.innerText));
 // un venditore non vede la pagina
 await B.evaluate(() => (location.hash = '#/attivita')); await waitText(B, 'Non hai il permesso'); log('venditore senza permesso su #/attivita → "Non hai il permesso" ✓');
+// interruttore spento → nessun caricamento, solo messaggio
+await fetch(`http://localhost:8080/v1/projects/${PJ}/databases/(default)/documents/config/features?updateMask.fieldPaths=activity`, { method: 'PATCH', headers: { Authorization: 'Bearer owner', 'content-type': 'application/json' }, body: JSON.stringify({ fields: { activity: { booleanValue: false } } }) });
+await sleep(1500); await A.evaluate(() => (location.hash = '#/attivita')); await sleep(1500); await waitText(A, 'Attività in attivazione', 10000).then(() => log('interruttore spento → "Attività in attivazione", nessun caricamento ✓')).catch(() => fail('messaggio interruttore spento'));
 await browser.close(); log(process.exitCode ? 'TEST FALLITO' : 'TEST OK');

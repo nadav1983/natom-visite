@@ -60,10 +60,23 @@ service cloud.firestore {
       }
     }
 
-    // Storico di TUTTI i negozi con una sola query (pagina Attività, collectionGroup "history"): solo lettura,
-    // stesse condizioni della regola per negozio. Creazione/modifica restano regolate solo da /shops/{shopId}/history.
-    match /{path=**}/history/{hId} {
-      allow read: if approved() || isAdmin();
+    // ---- Registro attività (pagina Attività) ----
+    // Una voce per ogni salvataggio di un OPERATORE, scritta dall'app nello stesso batch della voce di storico
+    // (stesso id). Il server Natom Campagne non scrive qui. Il telefono legge solo questa collezione: niente calcoli.
+    match /activity/{aId} {
+      // admin: tutto; altri: solo le voci degli operatori che l'admin gli ha permesso di vedere
+      allow read: if isAdmin()
+        || (approved() && resource.data.uid in me().get('canViewActivityOf', []));
+      // operatore: solo voci proprie, con l'ora del server, insieme alla voce di storico con lo stesso id;
+      // admin: anche le voci importate dallo storico esistente (script di importazione)
+      allow create: if isAdmin()
+        || (approved()
+          && request.resource.data.keys().hasOnly(['shopId', 'ragione_sociale', 'citta', 'provincia', 'uid', 'nome', 'at', 'nuovo', 'modifiche'])
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.at == request.time
+          && request.resource.data.shopId is string
+          && existsAfter(/databases/$(database)/documents/shops/$(request.resource.data.shopId)/history/$(aId)));
+      allow update, delete: if isAdmin();
     }
 
     // ---- Configurazione (versione dataset) ----

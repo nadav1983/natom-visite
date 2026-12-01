@@ -4,7 +4,7 @@ import { initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, con
   signInWithEmailAndPassword, signOut, onAuthStateChanged, sendEmailVerification, sendPasswordResetEmail,
   EmailAuthProvider, reauthenticateWithCredential, deleteUser } from 'firebase/auth';
 import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, connectFirestoreEmulator, doc, setDoc, updateDoc, deleteDoc,
-  collection, query, where, onSnapshot, getDocs, getDocsFromServer, writeBatch, serverTimestamp, Timestamp, orderBy, limit, collectionGroup, startAfter } from 'firebase/firestore';
+  collection, query, where, onSnapshot, getDocs, getDocsFromServer, writeBatch, serverTimestamp, Timestamp, orderBy, limit, startAfter } from 'firebase/firestore';
 import { firebaseConfig, EMULATOR, ADMIN_EMAIL } from './firebase-config.js';
 
 let app, auth, db;
@@ -59,7 +59,7 @@ export function fromDoc(id, d) {
   const o = { _id: id };
   for (const [k, v] of Object.entries(d)) {
     if (k === 'updatedAt') o._u = v && v.toMillis ? v.toMillis() : 0;
-    else if (k !== 'modificato_uid') o[k] = v;
+    else if (k !== 'modificato_uid' && !k.startsWith('camp_')) o[k] = v; // i campi di Natom Campagne non servono all'app Visite: non si tengono in memoria né sul telefono
   }
   return o;
 }
@@ -85,32 +85,42 @@ export async function getHistoryAll(id, sinceMs = 0, lim = 500) {
   const q = sinceMs > 0 ? query(c, where('at', '>', Timestamp.fromMillis(sinceMs)), orderBy('at', 'desc'), limit(lim)) : query(c, orderBy('at', 'desc'), limit(lim));
   return (await getDocsFromServer(q)).docs.map(histDoc);
 }
-// Tutto lo storico di TUTTI i negozi con una sola query (collectionGroup), a pagine, solo le voci dopo sinceMs.
-// Richiede: regola "match /{path=**}/history/{id} allow read" + indice collection group su "at".
-// Se mancano, Firestore risponde permission-denied / failed-precondition e la pagina Attività usa il metodo per negozio.
-export async function getHistoryGroup(sinceMs = 0, onPage, page = 2000) {
-  const out = []; let last = null;
-  for (;;) {
-    const parts = [collectionGroup(db, 'history'), where('at', '>', Timestamp.fromMillis(Math.max(0, sinceMs))), orderBy('at', 'asc')];
-    if (last) parts.push(startAfter(last)); parts.push(limit(page));
-    const s = await getDocsFromServer(query(...parts));
-    for (const d of s.docs) { const p = d.ref.parent.parent; if (p && p.parent.id === 'shops') out.push({ shop: p.id, ...histDoc(d) }); }
-    if (onPage) onPage(out.length);
-    if (s.size < page) break; last = s.docs[s.docs.length - 1];
-  }
-  return out;
-}
 export const newShopId = () => doc(collection(db, 'shops')).id;
 
 // Salva i campi cambiati + storico. La promessa si risolve quando il server conferma (offline resta in coda).
-export function saveShop(id, changes, prev, user) {
+// Con act (attività attiva nel database, config/features.activity) nello STESSO batch si scrive anche la voce
+// activity/{stesso id dello storico}: la pagina Attività legge solo quella collezione, già pronta.
+export function saveShop(id, changes, prev, user, act) {
   const b = writeBatch(db);
   const data = { ...changes, modificato_uid: user.uid, updatedAt: serverTimestamp() };
   b.set(doc(db, 'shops', id), data, { merge: true });
   const diff = {};
   for (const k of Object.keys(changes)) if (!['ultima_modifica', 'modificato_da'].includes(k)) diff[k] = { da: prev?.[k] ?? null, a: changes[k] ?? null };
-  b.set(doc(collection(db, 'shops', id, 'history')), { uid: user.uid, nome: user.nome, at: serverTimestamp(), quando: changes.ultima_modifica, nuovo: !prev, modifiche: diff });
+  const h = doc(collection(db, 'shops', id, 'history'));
+  b.set(h, { uid: user.uid, nome: user.nome, at: serverTimestamp(), quando: changes.ultima_modifica, nuovo: !prev, modifiche: diff });
+  if (act) b.set(doc(db, 'activity', h.id), { shopId: id, ragione_sociale: act.ragione_sociale ?? null, citta: act.citta ?? null, provincia: act.provincia ?? null,
+    uid: user.uid, nome: user.nome, at: serverTimestamp(), nuovo: !prev, modifiche: diff });
   return b.commit();
+}
+// Pagina Attività: voci già pronte nel database, solo quelle dopo sinceMs (lettura incrementale, a pagine).
+// uids = null (admin: tutte) oppure elenco di operatori visibili (max 30 per query, regola canViewActivityOf).
+export async function getActivity(sinceMs, uids, page = 1000) {
+  const groups = uids ? Array.from({ length: Math.ceil(uids.length / 30) }, (_, i) => uids.slice(i * 30, i * 30 + 30)) : [null];
+  const out = [];
+  for (const g of groups) {
+    let last = null;
+    for (;;) {
+      const parts = [collection(db, 'activity')];
+      if (g) parts.push(where('uid', 'in', g));
+      parts.push(where('at', '>', Timestamp.fromMillis(Math.max(0, sinceMs))), orderBy('at', 'asc'));
+      if (last) parts.push(startAfter(last)); parts.push(limit(page));
+      const s = await getDocsFromServer(query(...parts));
+      for (const d of s.docs) { const x = d.data(); out.push({ id: d.id, shopId: x.shopId, ragione_sociale: x.ragione_sociale || '', citta: x.citta || '', provincia: x.provincia || '',
+        uid: x.uid || '', nome: x.nome || '', nuovo: !!x.nuovo, modifiche: x.modifiche || {}, atMs: x.at && x.at.toMillis ? x.at.toMillis() : 0 }); }
+      if (s.size < page) break; last = s.docs[s.docs.length - 1];
+    }
+  }
+  return out;
 }
 // Storico di un negozio a partire da `sinceMs` (indice automatico su "at", nessuna regola nuova)
 export async function getHistorySince(id, sinceMs, lim = 30) {
