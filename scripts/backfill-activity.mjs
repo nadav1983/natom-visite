@@ -25,6 +25,7 @@ let reads = 0; const cnt = s => { reads += Math.max(1, s.size ?? 1); return s; }
 const me = await getDoc(doc(db, 'users', auth.currentUser.uid)); reads++;
 const isAdmin = me.exists() && me.data().stato === 'approvato' && me.data().ruolo === 'admin';
 if (WRITE && !isAdmin) { console.log('Per scrivere serve un account ADMIN approvato. Nessuna modifica fatta.'); process.exit(2); }
+const isMergeEntry = x => !!x.unione || !!x.unita_in || !!x.copiato_da || Object.keys(x.modifiche || {}).some(k => k === 'Unione schede' || k === 'Unita nella scheda');
 const isSys = x => x.uid === 'natom-campagne-server' || /^SYNC\b/i.test(String(x.nome || ''));
 
 if (WRITE) { await setDoc(doc(db, 'config', 'features'), { activity: true, activityOnAt: serverTimestamp() }, { merge: true }); console.log('config/features.activity = true'); }
@@ -37,6 +38,7 @@ const entries = []; let sysN = 0, i = 0;
 await Promise.all(Array.from({ length: 12 }, async () => { while (i < ids.length) { const id = ids[i++];
   const s = cnt(await getDocsFromServer(collection(db, 'shops', id, 'history')));
   for (const h of s.docs) { const x = h.data(); if (isSys(x)) { sysN++; continue; }
+    if (isMergeEntry(x)) continue; // unione doppioni (voce di servizio o copia di storico di un'altra scheda): non è attività di un operatore
     const r = info.get(id);
     entries.push({ id: h.id, data: { shopId: id, ragione_sociale: r.ragione_sociale ?? null, citta: r.citta ?? null, provincia: r.provincia ?? null,
       uid: x.uid || '', nome: x.nome || '', at: x.at || Timestamp.fromMillis(0), nuovo: !!x.nuovo, modifiche: x.modifiche || {} } }); } } }));

@@ -59,6 +59,7 @@ export function fromDoc(id, d) {
   const o = { _id: id };
   for (const [k, v] of Object.entries(d)) {
     if (k === 'updatedAt') o._u = v && v.toMillis ? v.toMillis() : 0;
+    else if (k === 'unione_at' || k === 'merged_at') o[k] = v && v.toMillis ? { seconds: Math.floor(v.toMillis() / 1000) } : v; // solo l'istante, in forma semplice
     else if (k !== 'modificato_uid' && !k.startsWith('camp_')) o[k] = v; // i campi di Natom Campagne non servono all'app Visite: non si tengono in memoria né sul telefono
   }
   return o;

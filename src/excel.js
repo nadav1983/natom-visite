@@ -4,6 +4,10 @@ import { ORIG_COLS, VISIT_COLS, META_COLS, ALL_COLS, COLORI, coloreById, coloreB
 export function today() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
 export function nowStamp() { const d = new Date(); return today() + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); }
 
+// Scheda toccata SOLO dall'unione dei doppioni (updatedAt e unione_at nello stesso istante): non conta come "modificata oggi"
+const tsMs = t => (t && typeof t.toMillis === 'function' ? t.toMillis() : t && typeof t.seconds === 'number' ? t.seconds * 1000 : 0);
+export const mergeOnly = r => { const u = tsMs(r.unione_at); return !!u && !r._local && !!r._u && Math.abs(r._u - u) < 2000; };
+
 // Legge un .xlsx (ArrayBuffer) -> array di oggetti con le colonne note
 export function parseWorkbook(buf) {
   const wb = XLSX.read(buf, { type: 'array', cellDates: true, cellStyles: true });
@@ -51,7 +55,7 @@ export function buildWorkbook(rows, who, legenda = {}) {
   const vis = rows.filter(r => r.visitato === 'sì').length;
   const R = [['Metrica', 'Valore'], ['Totale righe', rows.length], ['Visitati', vis], ['Da visitare', rows.length - vis],
     ['Con WhatsApp', rows.filter(r => r.whatsapp || r.whatsapp_link).length], ['Con email', rows.filter(r => r.email).length],
-    ['Con sito', rows.filter(r => r.sito).length], ['Colorati', rows.filter(r => r.colore).length], ['Modificati oggi', rows.filter(r => (r.ultima_modifica || '').startsWith(today())).length],
+    ['Con sito', rows.filter(r => r.sito).length], ['Colorati', rows.filter(r => r.colore).length], ['Modificati oggi', rows.filter(r => !mergeOnly(r) && (r.ultima_modifica || '').startsWith(today())).length],
     ['Esportato il', nowStamp()], ['Esportato da', who || ''], [], ['esito', 'count'], ...countBy(rows.filter(r => r.visitato === 'sì'), r => r.esito),
     [], ['colore', 'count'], ...countBy(rows.filter(r => r.colore), r => r.colore + ' (' + (legenda[r.colore] || coloreById(r.colore)?.leg || '') + ')'), [], ['categoria', 'count'], ...countBy(rows, r => r.categoria), [], ['stato', 'count'], ...countBy(rows, r => r.stato),
     [], ['provincia', 'count'], ...countBy(rows, r => r.provincia)];

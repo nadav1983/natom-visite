@@ -6,7 +6,7 @@ import { isConfigured, EMULATOR } from './firebase-config.js';
 import * as C from './cloud.js';
 import * as L from './idb.js';
 import { ORIG_COLS, VISIT_COLS, EDIT_COLS, LABELS, ESITI, STATI_DEFAULT, CATEGORIE_DEFAULT, COLORI, coloreById, LEGENDA_DEFAULT } from './schema.js';
-import { parseWorkbook, buildWorkbook, addHistorySheet, workbookBase64, workbookArray, today, nowStamp } from './excel.js';
+import { parseWorkbook, buildWorkbook, addHistorySheet, workbookBase64, workbookArray, today, nowStamp, mergeOnly } from './excel.js';
 
 const BASE_VERSION = 'base-2026-10-23';
 const SITE = 'https://nadav1983.github.io/natom-visite/';
@@ -19,6 +19,17 @@ const empty = v => v === null || v === undefined || String(v).trim() === '';
 const S = { user: null, profile: null, rows: new Map(), dataset: undefined, pending: 0, online: navigator.onLine, page: 50,
   filters: JSON.parse(localStorage.getItem('nv_filters') || '{}'), unsubs: [], changeUnsub: null, users: [], draft: null, booted: false, legenda: { ...LEGENDA_DEFAULT } };
 const leg = id => S.legenda[id] || LEGENDA_DEFAULT[id] || '';
+// ---- Schede unite (doppioni): la scheda "perdente" resta nel database con merged_into, ma non si mostra mai.
+// L'elenco degli id uniti sta anche in config/merged (letto da tutti i telefoni): serve per le schede incluse nell'app
+// (base.json) e per quelle già sincronizzate, che non ricevono modifiche perché l'unione non cambia updatedAt.
+S.merged = new Set(); S.mergedMap = {};
+const mergedTo = id => { const r = S.rows.get(id); return (r && r.merged_into) || S.mergedMap[id] || null; };
+const isMerged = r => !!r && (!!r.merged_into || S.merged.has(r._id));
+function visRows() { const out = []; for (const r of S.rows.values()) if (!isMerged(r)) out.push(r); return out; }
+// scheda toccata SOLO dall'unione (stesso istante di updatedAt e unione_at): non è una visita né una modifica vera
+const modifiedToday = (r, t) => !sysRow(r) && !mergeOnly(r) && (r.ultima_modifica || '').startsWith(t);
+const MERGE_KEYS = ['Unione schede', 'Unita nella scheda'];
+const isMergeEntry = x => Object.keys(x?.modifiche || {}).some(k => MERGE_KEYS.includes(k)) || !!x?.unione || !!x?.unita_in || !!x?.copiato_da;
 
 function toast(msg, ms = 2600) { const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add('hidden'), ms); }
 function setTitle(t, back) { $('#title').innerHTML = esc(t) + syncDot(); $('#btnBack').classList.toggle('hidden', !back); $('#btnTools').classList.toggle('hidden', !S.profile || S.profile.stato !== 'approvato'); }
@@ -84,7 +95,13 @@ async function loadBase() {
 async function bootData() {
   S.booted = true;
   try { const local = await L.getAllRows(); S.rows = new Map(local.map(r => [r._id, r])); } catch (e) { console.warn(e); }
+  try { const m = await L.getMeta('merged'); if (m && m.ids) { S.merged = new Set(m.ids); S.mergedMap = m.map || {}; } } catch (e) { console.warn(e); }
   if (S.rows.size) route();
+  // elenco delle schede unite (doppioni): sempre aggiornato, anche per le schede che il telefono ha già
+  S.unsubs.push(C.watchConfig('merged', d => { const ids = Array.isArray(d?.ids) ? d.ids : [], map = d?.map && typeof d.map === 'object' ? d.map : {};
+    const same = ids.length === S.merged.size && ids.every(i => S.merged.has(i)); S.merged = new Set(ids); S.mergedMap = map;
+    if (same) return; L.setMeta('merged', { ids, map }).catch(() => {});
+    const h = location.hash; if (h === '' || h === '#/' || h === '#/menu') route(); else if (h === '#/attivita') drawActivity(); }, e => console.warn('merged', e)));
   // interruttore "attività nel database": lo accende l'admin (script) DOPO aver pubblicato le regole di activity/
   S.unsubs.push(C.watchConfig('features', d => { const was = !!S.features?.activity; const rv0 = String(S.features?.rev?.seconds ?? ''); S.features = d || {}; if ((!!S.features.activity !== was || String(S.features.rev?.seconds ?? '') !== rv0) && location.hash === '#/attivita') drawActivity(); }, e => console.warn('features', e)));
   S.unsubs.push(C.watchConfig('legenda', d => { S.legenda = { ...LEGENDA_DEFAULT, ...(d || {}) }; }, e => console.warn('legenda', e)));
@@ -252,18 +269,18 @@ function errIt(e) {
 
 // ---------------- Elenco ----------------
 function searchKey(r) { if (!r._s) r._s = norm([r.ragione_sociale, r.indirizzo, r.citta, r.referente, r.telefono].join(' ')); return r._s; }
-function options(col, defaults = []) { const m = new Map(); for (const r of S.rows.values()) if (!empty(r[col])) m.set(r[col], (m.get(r[col]) || 0) + 1); defaults.forEach(d => m.has(d) || m.set(d, 0)); return [...m.entries()].sort((a, b) => b[1] - a[1]).map(x => x[0]); }
+function options(col, defaults = []) { const m = new Map(); for (const r of visRows()) if (!empty(r[col])) m.set(r[col], (m.get(r[col]) || 0) + 1); defaults.forEach(d => m.has(d) || m.set(d, 0)); return [...m.entries()].sort((a, b) => b[1] - a[1]).map(x => x[0]); }
 const CAT_LABELS = { gioielleria: 'Gioielleria', compro_oro: 'Compro oro', laboratorio_orafo: 'Laboratorio orafo', fabbrica_orafo: 'Fabbrica oreficeria',
   fabbrica_orafo_valenza: 'Fabbrica oreficeria (Valenza)', gioielleria_valenza: 'Gioielleria (Valenza)', monte_pegni: 'Monte dei pegni', casa_asta_gioielli: "Casa d'aste gioielli" };
 const catKey = v => String(v || '').toLowerCase().trim();
 const catLabel = v => CAT_LABELS[catKey(v)] || String(v || '').replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
 const cityKey = v => norm(v).replace(/^(a|r|in)\s+/, '');
-function cityOptions() { const m = new Map(); for (const r of S.rows.values()) { if (empty(r.citta)) continue; const k = cityKey(r.citta); const e = m.get(k); if (e) e.n++; else m.set(k, { label: String(r.citta).replace(/^(A|R|In)\s+/i, '').trim(), n: 1 }); } return [...m.values()].sort((a, b) => b.n - a.n); }
+function cityOptions() { const m = new Map(); for (const r of visRows()) { if (empty(r.citta)) continue; const k = cityKey(r.citta); const e = m.get(k); if (e) e.n++; else m.set(k, { label: String(r.citta).replace(/^(A|R|In)\s+/i, '').trim(), n: 1 }); } return [...m.values()].sort((a, b) => b.n - a.n); }
 function filtered() {
   const f = S.filters, q = norm(f.q), city = cityKey(f.citta), t = today();
   const qs = q ? q.split(' ') : [];
   const out = [];
-  for (const r of S.rows.values()) {
+  for (const r of visRows()) {
     if (city) { const c = cityKey(r.citta); if (c !== city && !(' ' + c + ' ').includes(' ' + city + ' ')) continue; }
     if (f.provincia && r.provincia !== f.provincia) continue;
     if (f.regione && r.regione !== f.regione) continue;
@@ -277,7 +294,7 @@ function filtered() {
     if (f.em === 'no' && r.email) continue;
     if (f.vis === 'si' && r.visitato !== 'sì') continue;
     if (f.vis === 'no' && r.visitato === 'sì') continue;
-    if (f.vis === 'oggi' && (sysRow(r) || !(r.ultima_modifica || '').startsWith(t))) continue;
+    if (f.vis === 'oggi' && !modifiedToday(r, t)) continue;
     if (f.vis === 'ric' && !(r.data_ricontatto && r.data_ricontatto <= t)) continue;
     if (qs.length) { const k = searchKey(r); if (!qs.every(w => k.includes(w))) continue; }
     out.push(r);
@@ -285,7 +302,7 @@ function filtered() {
   out.sort((a, b) => String(a.ragione_sociale || '').localeCompare(String(b.ragione_sociale || ''), 'it'));
   return out;
 }
-function countOpts(col, keyf = v => v) { const m = new Map(); for (const r of S.rows.values()) { if (empty(r[col])) continue; const k = keyf(r[col]); m.set(k, (m.get(k) || 0) + 1); } return [...m.entries()].sort((a, b) => b[1] - a[1]); }
+function countOpts(col, keyf = v => v) { const m = new Map(); for (const r of visRows()) { if (empty(r[col])) continue; const k = keyf(r[col]); m.set(k, (m.get(k) || 0) + 1); } return [...m.entries()].sort((a, b) => b[1] - a[1]); }
 function viewList() {
   setTitle('Cerca negozi');
   const f = S.filters;
@@ -316,7 +333,7 @@ function viewList() {
   const draw = () => {
     if (!$('#count') || !$('#list')) return;
     const rows = filtered();
-    $('#count').innerHTML = `<b>${rows.length.toLocaleString('it-IT')}</b> negozi trovati${S.rows.size !== rows.length ? ' su ' + S.rows.size.toLocaleString('it-IT') : ''}`;
+    $('#count').innerHTML = `<b>${rows.length.toLocaleString('it-IT')}</b> negozi trovati${visRows().length !== rows.length ? ' su ' + visRows().length.toLocaleString('it-IT') : ''}`;
     $('#list').innerHTML = rows.slice(0, S.page).map(r => { const col = coloreById(r.colore); return `<div class="item ${r.visitato === 'sì' ? 'vis' : ''}" data-id="${esc(r._id)}" ${col ? `style="border-left-color:${col.dot};background:#${col.hex}"` : ''}>
       <button class="pal" data-pal="1" aria-label="Colore">${col ? `<span class="dot" style="background:${col.dot}"></span>` : '🎨'}</button>
       <div class="n">${esc(r.ragione_sociale || '(senza nome)')}</div>
@@ -400,6 +417,11 @@ function updateSaveBar() {
 }
 function rerenderDetail(id) { const y = window.scrollY; viewDetail(id); window.scrollTo(0, y); }
 function viewDetail(id) {
+  const into = mergedTo(id) || (S.merged.has(id) ? '' : null);
+  if (into !== null && !(S.edit && S.edit.id === id && editDirty())) {
+    if (into && S.rows.has(into) && !S.merged.has(into)) { history.replaceState(null, '', '#/shop/' + encodeURIComponent(into)); return viewDetail(into); }
+    setTitle('Negozio', true); app.innerHTML = '<div class="card">Questa scheda è stata unita a un\'altra.</div>'; return;
+  }
   const base = baseRow(id);
   if (!base) { setTitle('Negozio', true); app.innerHTML = '<div class="card">Negozio non trovato.</div>'; return; }
   if (!S.edit || S.edit.id !== id) S.edit = { id, ch: {} };
@@ -500,14 +522,14 @@ async function viewHistory(id) {
 // ---------------- Menu / esportazione / importazione ----------------
 function viewMenu() {
   setTitle('Menu', true);
-  const p = S.profile, adm = p.ruolo === 'admin', rows = [...S.rows.values()], t = today();
+  const p = S.profile, adm = p.ruolo === 'admin', rows = visRows(), t = today();
   const pend = S.users.filter(u => u.stato === 'in_attesa').length;
   app.innerHTML = `<div class="card"><b>${esc(p.nome)}</b> <span class="badge ${adm ? 'cat' : ''}">${adm ? 'admin' : 'venditore'}</span><div class="muted">${esc(p.email)}</div>
    <div class="muted">${S.online ? (S.pending ? `Invio di ${S.pending} modifiche in corso…` : '✓ Sincronizzato') : '● Offline: le modifiche partiranno quando torna la rete'}</div></div>
   <div class="card"><div class="stat"><span>Negozi nel database</span><b>${rows.length.toLocaleString('it-IT')}</b></div>
    <div class="stat"><span>Visitati</span><b>${rows.filter(r => r.visitato === 'sì').length}</b></div>
    <div class="stat"><span>Colorati</span><b>${rows.filter(r => r.colore).length}</b></div>
-   <div class="stat"><span>Modificati oggi</span><b>${rows.filter(r => !sysRow(r) && (r.ultima_modifica || '').startsWith(t)).length}</b></div></div>
+   <div class="stat"><span>Modificati oggi</span><b>${rows.filter(r => modifiedToday(r, t)).length}</b></div></div>
   <button class="btn gold" id="exAll">⬇ Scarica Excel aggiornato</button>
   <button class="btn" id="exToday">⬇ Scarica solo modifiche di oggi</button>
   <button class="btn" id="bkp">💾 Backup (Excel completo con storico)</button>
@@ -531,7 +553,7 @@ function viewMenu() {
   if (adm) { $('#users').onclick = () => go('#/admin'); $('#legBtn').onclick = () => go('#/legenda'); $('#imp').onclick = () => pickExcel(); const lb = $('#loadBase'); if (lb) lb.onclick = () => uploadBase(); }
 }
 function sortedRows(todayOnly) {
-  let rows = [...S.rows.values()]; if (todayOnly) rows = rows.filter(r => !sysRow(r) && (r.ultima_modifica || '').startsWith(today()));
+  let rows = visRows(); if (todayOnly) rows = rows.filter(r => modifiedToday(r, today()));
   return rows.sort((a, b) => { const ar = /^r\d+$/.test(a._id), br = /^r\d+$/.test(b._id); if (ar && br) return a._id < b._id ? -1 : 1; if (ar !== br) return ar ? -1 : 1; return String(a.ultima_modifica || '').localeCompare(String(b.ultima_modifica || '')); });
 }
 // Backup: Excel completo + storico delle modifiche degli ultimi BKP_DAYS giorni
@@ -597,11 +619,11 @@ async function importExcel(buf, fname) {
   }
   // abbinamento: prima per id_app (colonna dell'export), poi per chiave nome|città|indirizzo|telefono;
   // con chiavi duplicate si abbinano le occorrenze nello stesso ordine
-  const idx = new Map(); for (const r of [...S.rows.values()].sort((a, b) => (a._id < b._id ? -1 : 1))) { const k = keyOf(r); if (!idx.has(k)) idx.set(k, []); idx.get(k).push(r); }
+  const idx = new Map(); for (const r of visRows().sort((a, b) => (a._id < b._id ? -1 : 1))) { const k = keyOf(r); if (!idx.has(k)) idx.set(k, []); idx.get(k).push(r); }
   const used = new Set();
   const upd = [], add = []; let same = 0; const who = S.profile.nome;
   for (const { id_app, ...r } of rows) {
-    let ex = id_app && S.rows.get(id_app);
+    let ex = id_app && S.rows.get(mergedTo(id_app) || id_app);
     if (ex && used.has(ex._id)) ex = null;
     if (!ex) ex = (idx.get(keyOf(r)) || []).find(x => !used.has(x._id));
     if (!ex) { add.push({ _id: C.newShopId(), ...r, ultima_modifica: r.ultima_modifica || nowStamp(), modificato_da: r.modificato_da || who }); continue; }
@@ -723,13 +745,13 @@ async function actLoad() {
   if (uids && !uids.length) return { failed: 0 };
   if (!navigator.onLine) return { failed: -1 };
   const list = await withTimeout(C.getActivity(c.max ? c.max - ACT_OVERLAP : 0, uids), 30000);
-  let n = 0; for (const x of list) { if (isSys(x)) continue; if (!c.e[x.id]) n++; c.e[x.id] = x; if (x.atMs > c.max) c.max = x.atMs; }
+  let n = 0; for (const x of list) { if (isSys(x) || isMergeEntry(x)) continue; if (!c.e[x.id]) n++; c.e[x.id] = x; if (x.atMs > c.max) c.max = x.atMs; }
   if (n || !c.saved) { c.saved = true; try { await L.setMeta(ACT_KEY, c); } catch (e) { console.warn('actfeed', e); } }
   return { failed: 0 };
 }
 function actBuild(p) {
   const [from, to] = actRange(p), map = new Map();
-  const xs = Object.values(ACT.fc.e).filter(x => x.atMs >= from && x.atMs < to).sort((a, b) => a.atMs - b.atMs); // dalla più vecchia
+  const xs = Object.values(ACT.fc.e).filter(x => x.atMs >= from && x.atMs < to && !isMergeEntry(x)).sort((a, b) => a.atMs - b.atMs); // dalla più vecchia
   for (const x of xs) {
     const k = (x.uid || x.nome) + '|' + x.shopId + (MULTI(p) ? '|' + dayKey(x.atMs) : ''); let e = map.get(k);
     if (!e) map.set(k, e = { id: x.shopId, uid: x.uid, nome: x.nome || '?', at: 0, nuovo: false, mods: {}, n: 0, rs: x.ragione_sociale, citta: x.citta, provincia: x.provincia });
